@@ -46,6 +46,10 @@
      passes (measured 2026-11-22: it reads only the table of contents).
   3. `pg_restore --list` lists `TABLE DATA public alembic_version`: the dump holds
      the application schema and its rows, not an empty or foreign database.
+     Unlike check 2, `--list` stops at the table of contents. A closed pipe on
+     the `gunzip` side here is normal for a large dump; the script checks
+     `--list`'s exit status and searches its output separately. Run
+     `bash scripts/test_db_backup.sh` to exercise both early exits offline.
 
   **None of these is a restore.** A clean full read does not prove the data
   loads, the constraints hold, or the roles exist. Only the drill
