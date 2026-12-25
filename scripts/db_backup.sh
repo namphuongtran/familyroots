@@ -59,10 +59,11 @@ if ! gunzip -c "$DUMP_PATH" | pg_restore --file=/dev/null; then
   echo "::error::check 2 failed (pg_restore full read): archive is truncated or unreadable"; exit 1
 fi
 echo "==> check 2 ok: pg_restore full read"
-# Capture first: under pipefail, grep -q closing the pipe early could fail the pipeline.
-TOC="$(gunzip -c "$DUMP_PATH" | pg_restore --list)" || {
+# No pipeline here: pg_restore --list and grep -q both stop reading early, and under pipefail the
+# SIGPIPE that gives their writer would fail a valid dump larger than the pipe buffer (#452).
+TOC=$(pg_restore --list < <(gunzip -c "$DUMP_PATH")) || {
   echo "::error::check 3 failed (pg_restore --list): cannot read the table of contents"; exit 1; }
-if ! printf '%s\n' "$TOC" | grep -Eq 'TABLE DATA public alembic_version([[:space:]]|$)'; then
+if ! grep -Eq 'TABLE DATA public alembic_version([[:space:]]|$)' <<< "$TOC"; then
   echo "::error::check 3 failed (TOC): no 'TABLE DATA public alembic_version' entry, dump lacks the application schema and rows"; exit 1
 fi
 echo "==> check 3 ok: TOC lists TABLE DATA public alembic_version"
