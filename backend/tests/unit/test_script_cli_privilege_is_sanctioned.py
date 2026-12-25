@@ -23,7 +23,9 @@ The tree invokes exactly two of them: `pg_dump` at `scripts/db_backup.sh:40` and
 `scripts/restore_drill.sh:130`. There is no `createuser`, no `dropuser`, no `createdb` and no
 `dropdb` anywhere. **The gap was never a live defect; it was that the guards' shape had a hole
 their own error messages did not admit to.** Since 2026-10-11 (#282) `scripts/db_backup.sh:36` also
-runs `pg_dump --version`, to log which client the backup used. It connects to nothing.
+runs `pg_dump --version`, to log which client the backup used. It connects to nothing. Since #400
+the same script runs `pg_restore` three times, to check the dump it has just written. None of the
+three names a database.
 
 *(A note on that measurement, because it nearly went in wrong. `git grep -E` is POSIX ERE, where
 `\b` is not a word boundary. The first run of the command above used `\b(...)\b` and returned
@@ -106,9 +108,9 @@ until someone classifies it.
 **`pg_dump` is silent by decision, not by omission.** It reads; it neither escalates nor
 destroys, and the seed's end state names those two. `scripts/db_backup.sh:40` is the invocation
 that decision leaves silent, with the `pg_dump --version` at `:36`, and
-`test_the_backup_script_is_silent_because_pg_dump_reads` pins it, so anyone who later gives
-`pg_dump` a class is told immediately that `db_backup.sh` then needs an entry. Exfiltration —
-`pg_dump` writing the whole database to a file, `pg_dumpall` writing role password hashes — is
+`test_the_backup_script_only_reads_its_own_dump` pins it, so anyone who later gives `pg_dump` a
+class is told immediately that the entry for `db_backup.sh` has to cover it. Exfiltration
+(`pg_dump` writing the whole database to a file, `pg_dumpall` writing role password hashes) is
 **not** this guard's subject. Say so rather than implying a silent CLI is a safe one.
 
 ## The escalating flags, read at source
@@ -420,6 +422,17 @@ _SANCTIONED: dict[str, _Sanction] = {
             "this table can override."
         ),
     ),
+    "scripts/db_backup.sh": _Sanction(
+        classes=frozenset({"restore"}),
+        decisions=("docs/ops/backup-restore.md",),
+        why=(
+            "restore: the backup checks its own dump before it uploads it, and the runbook's "
+            "'Integrity checks' names the two readings, --file=/dev/null and --list. Neither "
+            "connects to a database. The class would also admit a pg_restore -d, in a script "
+            "that holds production's DATABASE_URL, so "
+            "test_the_backup_script_only_reads_its_own_dump pins the exact calls."
+        ),
+    ),
 }
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -633,8 +646,7 @@ def test_every_script_that_invokes_a_privileged_cli_is_named_in_the_sanction_tab
     """Check 1: a script that runs `pg_restore` or `dropdb` must be named by a decision.
 
     A script whose only Postgres call reads — `pg_dump`, `pg_isready`, a `psql` without `-f` —
-    raises nothing and needs no entry. That is where the false-positive budget goes, and it is
-    why `scripts/db_backup.sh` is absent from the table.
+    raises nothing and needs no entry. That is where the false-positive budget goes.
     """
     offences = [
         f"{key}:{inv.line} invokes {inv.cli} ({inv.cls})"
@@ -740,13 +752,13 @@ def test_the_scanner_reads_the_real_drill_as_one_restore_and_one_sql_file() -> N
     assert found == [(130, "pg_restore", "restore"), (149, "psql", "sql_file")], found
 
 
-def test_the_backup_script_is_silent_because_pg_dump_reads() -> None:
-    """`pg_dump` is silent by decision, and this is the invocation that decision covers.
+def test_the_backup_script_only_reads_its_own_dump() -> None:
+    """Every `pg_restore` in the backup reads the dump file, and none names a database.
 
-    `scripts/db_backup.sh:40` pipes a custom-format dump into gzip. It neither escalates nor
-    destroys, which is this guard's subject, so the script needs no sanction entry. If anyone
-    later gives `pg_dump` a class — for exfiltration, say, which this guard does not judge —
-    this test fails and tells them `db_backup.sh` needs an entry in the same change.
+    The script holds production's `DATABASE_URL`, and its sanctioned class, `restore`, also covers
+    `pg_restore -d "$DATABASE_URL"`. So the exact calls are pinned here, as the drill's are above.
+    `pg_dump` is absent from the list because it is silent by decision: `scripts/db_backup.sh:40`
+    pipes a custom-format dump into gzip. If anyone later gives `pg_dump` a class, this test fails.
     """
     path = _REPO_ROOT / "scripts" / "db_backup.sh"
     assert path.is_file(), f"{path} is missing; .github/workflows/db-backup.yml runs it"
@@ -754,8 +766,13 @@ def test_the_backup_script_is_silent_because_pg_dump_reads() -> None:
     assert "pg_dump --format=custom" in text, (
         "db_backup.sh no longer runs pg_dump; this test is pinning a line that has moved"
     )
-    assert _invocations(text) == [], _invocations(text)
-    assert _key(path) not in _SANCTIONED, "a silent script must not carry a sanction entry"
+    # Raw tokens: `_segments` keeps the `)` that closes a quoted `$(`, and splits at `<(`.
+    found = [inv.tokens for inv in _invocations(text)]
+    assert found == [
+        ("pg_restore", "--version)", "at"),
+        ("pg_restore", "--file=/dev/null"),
+        ("pg_restore", "--list", "<", "<"),
+    ], found
 
 
 def test_a_dsn_ending_in_a_database_name_is_not_an_invocation() -> None:
