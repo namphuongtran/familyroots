@@ -9,7 +9,10 @@
   "pnpm": {
     "onlyBuiltDependencies": [
       "@sentry/cli"
-    ]
+    ],
+    "overrides": {
+      "@sentry/bundler-plugins>glob": "^14.0.6"
+    }
   },
   "scripts": {
     "dev": "next dev",

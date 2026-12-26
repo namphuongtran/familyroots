@@ -1184,6 +1184,24 @@ invitation route, a race inside Next, and it stays that way until the server res
 under `src/app` changes. See "`next dev` carried a patch until Next 16.4.6" below and ADR-069. With nothing listening,
 the old and new configs start the same servers, so neither failure reads on this change.
 
+## Dependabot cannot patch a transitive package here (2026-12-25)
+
+For a package that only another package depends on, Dependabot runs
+`pnpm update <name>@<version> --lockfile-only --no-save -r`. On pnpm 10.6.0 that exits 0 and changes
+nothing, so the run ends in `security_update_not_possible` and no pull request opens. Adding a
+`pnpm-workspace.yaml` does not help: the command then moves unrelated packages and still not the
+named one. A red Dependabot run for `/web` therefore means "raise it by hand":
+
+1. Put `"<name>@<major>": "<patched range>"` in `pnpm.overrides` in `package.json`, and run
+   `pnpm install --lockfile-only`.
+2. Take the override out and run it again. The lockfile keeps the patched version when the parent's
+   own range admits it. Read the lockfile diff: `undici` held, `semver@7` went back because
+   `dependency-cruiser@18.1.0` pins `7.8.5`, and the override never moved `vite` at all.
+
+**One override stays: `@sentry/bundler-plugins>glob`.** Sentry 10 asks for `glob@^13.0.6`, every
+`glob@13` asks for `minimatch@^10`, and no patched `minimatch@10` exists. Delete the override when
+`@sentry/nextjs` goes to 11, whose plugin asks for `glob@^14.0.6` itself.
+
 ## `next dev` carried a patch until Next 16.4.6 (#228, ADR-069)
 
 **The patch is gone (2026-11-21, #362).** Next 16.4.6 fixes the race upstream: before watching,
