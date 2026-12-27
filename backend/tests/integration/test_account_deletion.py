@@ -39,11 +39,16 @@ readings on ``main`` at ``533d019`` come first, because three tests were written
 - the undo removed: the provider-failure test reads ``viewer`` where ``admin`` was.
 - the undo widened to every viewer row of the user: the same test reads ``admin`` on the
   row that was a viewer before the request.
+- the undo matched on the role alone, without the row's ``updated_at``: the co-admin's
+  ``viewer`` test reads ``admin`` in the clan where the co-admin had just set ``viewer``.
+- the second look at the admin sets removed from the deleting transaction: the
+  left-without-an-admin test finds no ``clans_left_without_admin`` in the audit row.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -311,6 +316,26 @@ def _auth(user_id: uuid.UUID) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+async def _set_role(
+    http: AsyncClient, *, actor: uuid.UUID, clan: uuid.UUID, target: uuid.UUID, role: str
+) -> int | str:
+    """``PATCH /clans/me/users/{target}/role`` as ``actor``, the route an admin's own
+    client uses. Run as a task of its own, so the clan it selects does not reach the
+    request it is sent from inside of, and bounded, so a lock reads as a wait."""
+    try:
+        answer = await asyncio.wait_for(
+            http.patch(
+                f"/api/v1/clans/me/users/{target}/role",
+                params={"role": role},
+                headers={**_auth(actor), "X-Current-Clan-Id": str(clan)},
+            ),
+            timeout=5,
+        )
+    except TimeoutError:
+        return "waited on a lock the deletion holds"
+    return answer.status_code
+
+
 # ── the readings ──────────────────────────────────────────────────────────────
 
 
@@ -367,6 +392,7 @@ async def test_deleting_an_account_removes_the_provider_user_roles_profile_and_a
     assert f"acct-{user.hex[:10]}@example.com" not in audit.new_value
     assert "Người Dùng" not in audit.new_value
     assert str(clan_a) in audit.new_value and str(clan_b) in audit.new_value
+    assert set(json.loads(audit.new_value)) == {"profile_removed", "clan_ids"}
 
 
 async def test_the_last_admin_of_a_clan_is_refused_and_nothing_is_deleted(
@@ -609,3 +635,85 @@ async def test_a_co_admin_who_deletes_while_the_first_is_at_the_provider_is_refu
     assert await _rows_of(engine, second) == {"profile": 1, "roles": 1, "tokens": 1}
     assert await _roles_of(engine, second) == [(clan, "admin", True)]
     assert await _approved_admins(engine, clan) == 1
+
+
+async def test_a_role_a_co_admin_sets_while_the_provider_call_fails_is_not_undone(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """The undo puts back what the deletion took, and nothing an admin decided in the
+    meantime. The person is an admin of two clans. While the provider call is in the
+    air, the co-admin of the first one sets them to ``viewer`` through the role route,
+    which is the role the step-down had already written, so the role alone cannot tell
+    the two writes apart. The provider then fails. The first clan must read ``viewer``,
+    as the co-admin decided, and the second ``admin``, as it was."""
+    decided, untouched = await _clan(engine), await _clan(engine)
+    user, co_admin, other = await _user(engine), await _user(engine), await _user(engine)
+    for clan, admin in (
+        (decided, user),
+        (decided, co_admin),
+        (untouched, user),
+        (untouched, other),
+    ):
+        await _role(engine, clan, admin, "admin")
+    seen: dict[str, Any] = {}
+
+    async def _the_co_admin_sets_viewer() -> None:
+        seen["set"] = await _set_role(
+            http, actor=co_admin, clan=decided, target=user, role="viewer"
+        )
+
+    identity.in_flight = _the_co_admin_sets_viewer
+    identity.fail = True
+
+    resp = await http.delete("/api/v1/auth/me", headers=_auth(user))
+
+    assert resp.status_code == 503, resp.text
+    assert seen["set"] == 200
+    assert {clan: role for clan, role, _ in await _roles_of(engine, user)} == {
+        decided: "viewer",
+        untouched: "admin",
+    }
+
+
+async def test_a_clan_the_gap_left_without_an_admin_is_named_in_the_audit_row(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """What the lock used to rule out and the step-down does not: while the provider
+    call is in the air, the co-admin promotes the person back and then steps down
+    themselves, both through the role route, and both are allowed, because at each
+    moment the clan has another admin. The provider account is gone by the time the
+    rows go, so the deletion cannot refuse. It must say so: the audit row names the
+    clan. The last assertion is the cost, read rather than hidden."""
+    clan = await _clan(engine)
+    user, co_admin = await _user(engine), await _user(engine)
+    await _role(engine, clan, user, "admin")
+    await _role(engine, clan, co_admin, "admin")
+    seen: dict[str, Any] = {}
+
+    async def _the_co_admin_promotes_them_back_then_steps_down() -> None:
+        seen["promote"] = await _set_role(
+            http, actor=co_admin, clan=clan, target=user, role="admin"
+        )
+        seen["step_down"] = await _set_role(
+            http, actor=co_admin, clan=clan, target=co_admin, role="viewer"
+        )
+
+    identity.in_flight = _the_co_admin_promotes_them_back_then_steps_down
+
+    resp = await http.delete("/api/v1/auth/me", headers=_auth(user))
+
+    assert resp.status_code == 200, resp.text
+    assert seen == {"promote": 200, "step_down": 200}
+    assert await _rows_of(engine, user) == {"profile": 0, "roles": 0, "tokens": 0}
+    async with engine.connect() as conn:
+        new_value = (
+            await conn.execute(
+                sa.text(
+                    "SELECT new_value::text FROM audit_logs "
+                    "WHERE action = 'account.delete' AND actor_id = :u"
+                ),
+                {"u": user},
+            )
+        ).scalar_one()
+    assert json.loads(new_value).get("clans_left_without_admin") == [str(clan)]
+    assert await _approved_admins(engine, clan) == 0

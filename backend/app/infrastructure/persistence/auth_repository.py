@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, exists, select, text, update
+from sqlalchemy import delete, exists, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.auth.platform_role import platform_role_of
@@ -19,6 +19,7 @@ from app.domain.auth.repository import (
     DeletedAccountRows,
     FCMTokenRepository,
     SoleAdminClan,
+    SteppedDownRole,
 )
 from app.infrastructure.persistence._profile import (
     ensure_profile_row,
@@ -158,7 +159,7 @@ class SqlAlchemyAccountRepository(AccountRepository):
         )
         return [SoleAdminClan(clan_id=c, clan_name=names.get(c, "")) for c in sole]
 
-    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[SteppedDownRole, ...]:
         rows = await self._session.execute(
             update(UserClanRole)
             .where(
@@ -167,17 +168,25 @@ class SqlAlchemyAccountRepository(AccountRepository):
                 UserClanRole.is_approved.is_(True),
             )
             .values(role=_STEPPED_DOWN_ROLE)
-            .returning(UserClanRole.id)
+            .returning(UserClanRole.id, UserClanRole.updated_at)
         )
-        return tuple(rows.scalars().all())
+        return tuple(SteppedDownRole(role_id=i, written_at=at) for i, at in rows)
 
-    async def restore_admin_roles(self, user_id: uuid.UUID, role_ids: Sequence[uuid.UUID]) -> None:
-        # Only a row still as step_down_as_admin left it. A role an admin changed in
-        # the meantime, or a row they removed, stays as they decided.
+    async def restore_admin_roles(
+        self, user_id: uuid.UUID, stepped_down: Sequence[SteppedDownRole]
+    ) -> None:
+        # Only a row nobody has written since the step-down. Every UPDATE of a role
+        # row moves updated_at (TimestampMixin's onupdate), so the pair is the row's
+        # version: a role an admin set in the meantime stands, even "viewer", which
+        # the role alone could not tell from the step-down's own.
+        # shortcut: updated_at is the writer's transaction start, so two writers that
+        # start in one microsecond read as one version; a version column if it matters.
         await self._session.execute(
             update(UserClanRole)
             .where(
-                UserClanRole.id.in_(role_ids),
+                tuple_(UserClanRole.id, UserClanRole.updated_at).in_(
+                    [(s.role_id, s.written_at) for s in stepped_down]
+                ),
                 UserClanRole.user_id == user_id,
                 UserClanRole.role == _STEPPED_DOWN_ROLE,
             )

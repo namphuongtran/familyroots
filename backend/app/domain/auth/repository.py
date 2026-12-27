@@ -105,6 +105,16 @@ class SoleAdminClan:
 
 
 @dataclass(frozen=True)
+class SteppedDownRole:
+    """A role row ``step_down_as_admin`` changed, with the ``updated_at`` that write
+    gave it. ``restore_admin_roles`` matches the pair, so a row anybody has written
+    since, even back to the same role, is left as they wrote it (ADR-079)."""
+
+    role_id: uuid.UUID
+    written_at: datetime
+
+
+@dataclass(frozen=True)
 class DeletedAccountRows:
     """What deleting an account's rows removed. Counts and clan ids only: none of it
     is personal data, so it may go into the audit row."""
@@ -128,9 +138,9 @@ class AccountRepository(Protocol):
         once serialize: the second re-reads after the first commits and is refused."""
         ...
 
-    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[SteppedDownRole, ...]:
         """Make the user a viewer wherever they are an approved admin, and return the
-        ids of the role rows changed.
+        role rows changed.
 
         Runs under ``lock_clans_where_sole_admin``'s lock and is committed before the
         provider call. From then on every count of a clan's admins leaves this user
@@ -138,9 +148,11 @@ class AccountRepository(Protocol):
         with no lock held while the provider answers (ADR-028)."""
         ...
 
-    async def restore_admin_roles(self, user_id: uuid.UUID, role_ids: Sequence[uuid.UUID]) -> None:
+    async def restore_admin_roles(
+        self, user_id: uuid.UUID, stepped_down: Sequence[SteppedDownRole]
+    ) -> None:
         """Undo ``step_down_as_admin`` after the provider call failed. A row somebody
-        else changed in the meantime keeps what they gave it."""
+        else wrote in the meantime keeps what they gave it, a viewer role included."""
         ...
 
     async def delete_account_rows(self, user_id: uuid.UUID) -> DeletedAccountRows:

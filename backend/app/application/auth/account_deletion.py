@@ -14,10 +14,11 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from app.application.shared.audit import track_audit_event
 from app.domain.auth.identity_provider import IdentityProvider
-from app.domain.auth.repository import AccountRepository
+from app.domain.auth.repository import AccountRepository, SteppedDownRole
 from app.domain.shared.exceptions import ConflictError
 from app.domain.shared.unit_of_work import UnitOfWork
 from app.domain.shared.value_objects import ActorInfo
@@ -58,7 +59,10 @@ class AccountDeletionHandler:
            so a co-admin who leaves in the gap is the last one and is refused.
         2. Delete the provider account. If that raises, the step-down is undone and
            the person can retry: nothing of theirs has changed.
-        3. Delete the rows, leave the tombstone, and commit with the audit row.
+        3. Lock the admin sets again, delete the rows, leave the tombstone, and
+           commit with the audit row. The provider account is gone by now, so this
+           step cannot refuse. If the gap made the user an admin again and left them
+           the only one, the audit row and an error log name the clan.
 
         Two windows are left. A request that dies between 1 and 2 leaves the person a
         viewer where they were an admin, in clans that all have another admin. A
@@ -84,7 +88,23 @@ class AccountDeletionHandler:
             await self._undo_step_down(user_id, stepped_down)
             raise
 
+        # Empty unless the gap made the user an admin again and the only one, as when
+        # a co-admin promotes them back and then steps down. The lock is the one the
+        # first step took, so this reads the admin sets the delete below leaves.
+        orphaned = [str(c.clan_id) for c in await self._repo.lock_clans_where_sole_admin(user_id)]
         removed = await self._repo.delete_account_rows(user_id)
+        new_value: dict[str, Any] = {
+            "profile_removed": removed.profile_removed,
+            "clan_ids": [str(c) for c in removed.clan_ids],
+        }
+        if orphaned:
+            new_value["clans_left_without_admin"] = orphaned
+            logger.error(
+                "account deletion: clans %s have no admin, user %s was the only one "
+                "when its rows went",
+                orphaned,
+                user_id,
+            )
         # Ids and counts only. The email and the name are the data being erased, and
         # the audit trail is append-only, so they must not be copied into it.
         track_audit_event(
@@ -94,18 +114,17 @@ class AccountDeletionHandler:
             resource_id=user_id,
             actor=ActorInfo(user_id=user_id, role=_ACCOUNT_ACTOR_ROLE),
             clan_id=None,
-            new_value={
-                "profile_removed": removed.profile_removed,
-                "clan_ids": [str(c) for c in removed.clan_ids],
-            },
+            new_value=new_value,
         )
         await self._uow.commit()
 
-    async def _undo_step_down(self, user_id: uuid.UUID, role_ids: Sequence[uuid.UUID]) -> None:
-        if not role_ids:
+    async def _undo_step_down(
+        self, user_id: uuid.UUID, stepped_down: Sequence[SteppedDownRole]
+    ) -> None:
+        if not stepped_down:
             return
         try:
-            await self._repo.restore_admin_roles(user_id, role_ids)
+            await self._repo.restore_admin_roles(user_id, stepped_down)
             await self._uow.commit()
         except Exception:
             # The caller must see the provider's failure, not this one. Ids only.
@@ -113,5 +132,5 @@ class AccountDeletionHandler:
                 "account deletion: user %s stays a viewer on role rows %s, "
                 "the admin role could not be restored",
                 user_id,
-                [str(r) for r in role_ids],
+                [str(s.role_id) for s in stepped_down],
             )
