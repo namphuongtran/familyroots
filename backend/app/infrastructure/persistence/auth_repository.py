@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, exists, select, text
+from sqlalchemy import delete, exists, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.auth.platform_role import platform_role_of
@@ -19,11 +20,18 @@ from app.domain.auth.repository import (
     FCMTokenRepository,
     SoleAdminClan,
 )
-from app.infrastructure.persistence._profile import ensure_profile_row
+from app.infrastructure.persistence._profile import (
+    ensure_profile_row,
+    replace_profile_with_tombstone,
+)
 from app.models.clan import Clan
 from app.models.user_clan_role import UserClanRole
 from app.models.user_fcm_token import UserFcmToken
 from app.models.user_profile import UserProfile as UserProfileModel
+
+# The role an admin holds between stepping down and the deletion (ADR-079): the
+# lowest one, so a request that dies in that gap leaves the least behind.
+_STEPPED_DOWN_ROLE = "viewer"
 
 
 def _profile_view(row: Any | None) -> AuthProfileView | None:
@@ -150,6 +158,32 @@ class SqlAlchemyAccountRepository(AccountRepository):
         )
         return [SoleAdminClan(clan_id=c, clan_name=names.get(c, "")) for c in sole]
 
+    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        rows = await self._session.execute(
+            update(UserClanRole)
+            .where(
+                UserClanRole.user_id == user_id,
+                UserClanRole.role == "admin",
+                UserClanRole.is_approved.is_(True),
+            )
+            .values(role=_STEPPED_DOWN_ROLE)
+            .returning(UserClanRole.id)
+        )
+        return tuple(rows.scalars().all())
+
+    async def restore_admin_roles(self, user_id: uuid.UUID, role_ids: Sequence[uuid.UUID]) -> None:
+        # Only a row still as step_down_as_admin left it. A role an admin changed in
+        # the meantime, or a row they removed, stays as they decided.
+        await self._session.execute(
+            update(UserClanRole)
+            .where(
+                UserClanRole.id.in_(role_ids),
+                UserClanRole.user_id == user_id,
+                UserClanRole.role == _STEPPED_DOWN_ROLE,
+            )
+            .values(role="admin")
+        )
+
     async def delete_account_rows(self, user_id: uuid.UUID) -> DeletedAccountRows:
         clan_ids = (
             (
@@ -163,15 +197,9 @@ class SqlAlchemyAccountRepository(AccountRepository):
             .all()
         )
         await self._session.execute(delete(UserFcmToken).where(UserFcmToken.user_id == user_id))
-        removed = (
-            await self._session.execute(
-                delete(UserProfileModel)
-                .where(UserProfileModel.id == user_id)
-                .returning(UserProfileModel.id)
-            )
-        ).first()
+        profile_removed = await replace_profile_with_tombstone(self._session, user_id)
         return DeletedAccountRows(
-            profile_removed=removed is not None, clan_ids=tuple(sorted(set(clan_ids)))
+            profile_removed=profile_removed, clan_ids=tuple(sorted(set(clan_ids)))
         )
 
 

@@ -1,8 +1,9 @@
 """Shared UserProfile provisioning — idempotent, race-safe upsert.
 
-The one writer of a new ``user_profiles`` row. The repos' ``ensure_profile``
-(register, onboard, invitation accept) and ``ensure_user_profile`` in
-``app/core/security.py`` (first authenticated request) all call it.
+Every writer of a new ``user_profiles`` row is here. ``ensure_profile_row`` writes an
+account's row: the repos' ``ensure_profile`` (register, onboard, invitation accept) and
+``ensure_user_profile`` in ``app/core/security.py`` (first authenticated request) all
+call it. ``replace_profile_with_tombstone`` writes the row a deleted account leaves.
 """
 
 from __future__ import annotations
@@ -25,6 +26,16 @@ logger = logging.getLogger(__name__)
 # schemas type the profile email as `str`, not `EmailStr`, so the placeholder is safe
 # to read back.
 RELEASED_EMAIL_DOMAIN = "released.invalid"
+# The email of the tombstone a deleted account leaves (ADR-079). The id in front of it
+# keeps the value unique under uq_user_profiles_email.
+DELETED_EMAIL_DOMAIN = "deleted.invalid"
+
+
+async def _lock_profile_id(session: AsyncSession, user_id: uuid.UUID) -> None:
+    """Serialise the writers of one account's row until the transaction ends."""
+    await session.execute(
+        sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtextextended(str(user_id), 0)))
+    )
 
 
 async def _release_email_held_by_another_profile(
@@ -88,9 +99,7 @@ async def ensure_profile_row(
     # make the loser fail on uq_user_profiles_email before it sees the winner's row.
     # Holding this transaction-level lock until commit means the loser's release
     # check and insert run after the winner's row is visible, so the id arbiter fires.
-    await session.execute(
-        sa.select(sa.func.pg_advisory_xact_lock(sa.func.hashtextextended(str(user_id), 0)))
-    )
+    await _lock_profile_id(session, user_id)
     await _release_email_held_by_another_profile(session, user_id, email)
     values: dict[str, Any] = {
         "id": user_id,
@@ -104,3 +113,33 @@ async def ensure_profile_row(
     stmt = pg_insert(UserProfile).values(**values).on_conflict_do_nothing(index_elements=["id"])
     await session.execute(stmt)
     await session.flush()
+
+
+async def replace_profile_with_tombstone(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    """Delete an account's profile row and leave a tombstone under its id (ADR-079).
+
+    Returns whether a profile row existed. The delete runs first, so the foreign keys
+    that point at the row act as they did when it was only deleted. The tombstone is
+    a new row: no email, no name, no person link, the default platform role, and
+    ``is_active = False``, which is what ``get_current_user`` refuses. An access token
+    issued before the deletion verifies until it expires, and without this row
+    ``ensure_user_profile`` would read its ``sub`` as a brand-new account.
+
+    Both statements are one transaction, under the lock ``ensure_profile_row`` takes,
+    so no reader ever finds the id without a row and no provisioning slips in between.
+    """
+    await _lock_profile_id(session, user_id)
+    removed = (
+        await session.execute(
+            sa.delete(UserProfile).where(UserProfile.id == user_id).returning(UserProfile.id)
+        )
+    ).first()
+    await session.execute(
+        sa.insert(UserProfile).values(
+            id=user_id,
+            email=f"{user_id}@{DELETED_EMAIL_DOMAIN}",
+            display_name=None,
+            is_active=False,
+        )
+    )
+    return removed is not None

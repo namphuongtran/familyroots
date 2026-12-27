@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -127,11 +128,30 @@ class AccountRepository(Protocol):
         once serialize: the second re-reads after the first commits and is refused."""
         ...
 
+    async def step_down_as_admin(self, user_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        """Make the user a viewer wherever they are an approved admin, and return the
+        ids of the role rows changed.
+
+        Runs under ``lock_clans_where_sole_admin``'s lock and is committed before the
+        provider call. From then on every count of a clan's admins leaves this user
+        out, so a co-admin who leaves in the meantime is the last one and is refused,
+        with no lock held while the provider answers (ADR-028)."""
+        ...
+
+    async def restore_admin_roles(self, user_id: uuid.UUID, role_ids: Sequence[uuid.UUID]) -> None:
+        """Undo ``step_down_as_admin`` after the provider call failed. A row somebody
+        else changed in the meantime keeps what they gave it."""
+        ...
+
     async def delete_account_rows(self, user_id: uuid.UUID) -> DeletedAccountRows:
         """Delete the user's clan roles (approved and pending), push tokens and
-        profile row. Identity claims go with the profile by foreign-key cascade.
-        Persons in the tree, including one linked to this account, are clan data and
-        stay."""
+        profile row, and leave a tombstone row under the same id. Identity claims go
+        with the profile by foreign-key cascade. Persons in the tree, including one
+        linked to this account, are clan data and stay.
+
+        The tombstone holds no email, no name and no person link, and is inactive, so
+        a still-unexpired access token is refused at the gate instead of being given
+        a fresh profile."""
         ...
 
 

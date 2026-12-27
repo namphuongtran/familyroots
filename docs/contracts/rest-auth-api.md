@@ -301,7 +301,8 @@ No body. On **200** (`{"data": {"message": "..."}}`) the backend has:
 
 - deleted the sign-in account at the identity provider (Supabase `auth.admin.delete_user`);
 - deleted every `user_clan_roles` row of the account, approved and pending, in every clan;
-- deleted its push tokens and its `user_profiles` row (identity claims go with the profile);
+- deleted its push tokens and its `user_profiles` row (identity claims go with the profile),
+  and left a tombstone row under the same id that holds no email, no name and no person link;
 - written one `account.delete` audit row (`clan_id` null, `resource_type = user`,
   `new_value = {"profile_removed": bool, "clan_ids": [...]}` — ids only, never the email or name).
 
@@ -312,13 +313,17 @@ linked to. To erase a person, a clan admin uses `POST /persons/{id}/anonymise`
 | Status | Code | When |
 |---|---|---|
 | 409 | `account.last_admin_transfer_first` | The caller is the only approved admin of at least one clan. `detail.clans` lists `{clan_id, clan_name}` for each. Nothing was deleted. The client points the person to transfer the admin role (`PATCH /clans/me/users/{user_id}/role`) first |
-| 503 | `auth_provider_unavailable` | The provider could not be reached. Nothing was deleted; retry |
+| 503 | `auth_provider_unavailable` | The provider could not be reached. Nothing was deleted and every role reads as it did; retry |
+
+The backend holds no database connection while it waits for the provider (ADR-028). The
+order of its steps is in ADR-079, amended 2026-12-27 (#453).
 
 **Sign out right after.** An access token already issued still verifies until it
-expires (Supabase's default is one hour). A request made with it in that window
-provisions a fresh, empty profile row through `ensure_user_profile`, which belongs to
-no clan. A client must clear its session on 200. (No client calls this route yet: the web and
-mobile screens for it are not built, ADR-079.)
+expires (Supabase's default is one hour). Every authenticated request made with it in
+that window, a second `DELETE /me` included, gets **403 `account_deactivated`**, the
+answer a deactivated account gets, and no profile is created for it. A client must clear
+its session on 200, and treats that 403 the same way. (No client calls this route yet: the
+web and mobile screens for it are not built, ADR-079.)
 
 ### Profile field semantics (login and `GET /me`)
 

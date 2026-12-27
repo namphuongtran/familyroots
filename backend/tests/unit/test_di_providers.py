@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import params as fastapi_params
 
+from app.core.database import get_db, get_system_db
 from app.infrastructure import dependencies as deps
 
 PROVIDERS = sorted(
@@ -37,17 +38,22 @@ def test_providers_are_discovered() -> None:
 
 def _invoke_provider(provider: Any) -> Any:
     """Call a provider, resolving each parameter the way FastAPI would:
-    ``db`` gets a mock session; a ``Depends(other_provider)`` default is
+    a session gets a mock session; a ``Depends(other_provider)`` default is
     resolved by invoking that provider recursively. This keeps the guard
-    honest for provider-to-provider wiring (e.g. ``get_identity_provider``)."""
+    honest for provider-to-provider wiring (e.g. ``get_identity_provider``).
+
+    A session is a parameter named ``db``, or one that depends on ``get_db`` or
+    ``get_system_db`` under any name: ``get_account_deletion_handler`` takes both
+    sessions (#453), and calling ``get_db()`` here would hand it the generator
+    FastAPI iterates, not the session it yields."""
     kwargs = {}
     for name, param in inspect.signature(provider).parameters.items():
-        if name == "db":
+        default = param.default
+        depends_on = default.dependency if isinstance(default, fastapi_params.Depends) else None
+        if name == "db" or depends_on in (get_db, get_system_db):
             kwargs[name] = MagicMock()
-        elif isinstance(param.default, fastapi_params.Depends) and callable(
-            param.default.dependency
-        ):
-            kwargs[name] = _invoke_provider(param.default.dependency)
+        elif callable(depends_on):
+            kwargs[name] = _invoke_provider(depends_on)
     return provider(**kwargs)
 
 

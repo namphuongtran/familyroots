@@ -6,9 +6,10 @@ fake received. None of them asks whether a handler method ran.
 
 **Wiring is production's.** ``get_db`` is a real ``RlsSession`` (the request role) and
 ``get_system_db`` is the privileged maker, the split ``create_app`` uses. The route
-depends on ``get_system_db`` for its writes (``get_account_deletion_handler``), and
-``get_current_user`` is the only dependency replaced, so JWT verification is the one
-thing not exercised.
+depends on ``get_system_db`` for its writes (``get_account_deletion_handler``). Since
+#453 ``get_current_user`` is not replaced either: every request carries a real RS256
+token and the JWKS cache holds this module's key, so the gate runs, and its read is what
+opens the request session's transaction. Only the identity provider is a fake.
 
 Negative controls run 2026-11-21, each seen to fail and then reverted:
 
@@ -21,6 +22,23 @@ Negative controls run 2026-11-21, each seen to fail and then reverted:
   ``assert 200 == 409``.
 - the ``delete_user`` call removed from the handler: three tests fail, the provider-outage
   one on ``assert 200 == 503``.
+
+Negative controls for #453, run 2026-12-27, each seen to fail and then reverted. The
+readings on ``main`` at ``533d019`` come first, because three tests were written red:
+
+- ``main``: the token test read ``'super_admin_required' == 'account_deactivated'``; the
+  nothing-held test read ``idle_in_transaction: 2`` and ``role_rows: 'locked'``; the
+  co-admin test read ``'waited on a lock the first request holds'``.
+- the tombstone insert removed: the token test fails as it did on ``main``.
+- the request session not released: the nothing-held test reads ``idle_in_transaction: 1``
+  with ``role_rows: 'free'``.
+- the first commit replaced by a flush: the nothing-held test reads ``'locked'``, and the
+  co-admin test waits on the lock.
+- the step-down removed: the co-admin test reads ``(200, None)``. The second admin was
+  deleted too, and the clan was left with none.
+- the undo removed: the provider-failure test reads ``viewer`` where ``admin`` was.
+- the undo widened to every viewer row of the user: the same test reads ``admin`` on the
+  row that was a viewer before the request.
 """
 
 from __future__ import annotations
@@ -66,9 +84,7 @@ _PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 @pytest.fixture()
 async def engine(migrated_db_url: str) -> AsyncGenerator[AsyncEngine]:
-    eng = create_async_engine(
-        migrated_db_url, connect_args={"application_name": _APPLICATION_NAME}
-    )
+    eng = create_async_engine(migrated_db_url, connect_args={"application_name": _APPLICATION_NAME})
     yield eng
     await eng.dispose()
 
@@ -282,7 +298,8 @@ def _auth(user_id: uuid.UUID) -> dict[str, str]:
             "sub": str(user_id),
             "email": _email(user_id),
             "aud": "authenticated",
-            "iss": f"{security_module.settings.SUPABASE_URL.rstrip('/')}/auth/v1",
+            # The issuer verify_supabase_token compares against, read off the same object.
+            "iss": f"{security_module.settings.SUPABASE_URL.rstrip('/')}/auth/v1",  # type: ignore[attr-defined]
             "iat": now,
             "exp": now + timedelta(hours=1),
             "user_metadata": {"full_name": "Người Dùng"},
@@ -498,8 +515,20 @@ async def test_a_token_issued_before_the_deletion_cannot_bring_the_profile_back(
         await _count(engine, "SELECT count(*) FROM user_profiles WHERE email = :e", e=_email(user))
         == 0
     )
-    assert await _profile_row(engine, user) == (f"{user}@deleted.invalid", None, None, False, "user")
+    assert await _profile_row(engine, user) == (
+        f"{user}@deleted.invalid",
+        None,
+        None,
+        False,
+        "user",
+    )
     assert await _rows_of(engine, user) == {"profile": 0, "roles": 0, "tokens": 0}
+
+    # The route the token was used on answers the same, and the provider is not asked
+    # a second time.
+    again = await http.delete("/api/v1/auth/me", headers=_auth(user))
+    assert (again.status_code, again.json()["error"]["code"]) == (403, "account_deactivated")
+    assert identity.deleted == [str(user)]
 
 
 async def test_nothing_is_held_while_the_provider_call_is_in_flight(

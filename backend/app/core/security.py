@@ -133,6 +133,10 @@ async def get_current_user(
     construction. Only an explicit ``is_active = False`` blocks; a missing
     profile row (``None``) is a brand-new account that ``ensure_user_profile``
     will provision on this same request.
+
+    A deleted account is the first case, not the second: ``DELETE /auth/me`` leaves
+    an inactive tombstone row under the ``sub`` (ADR-079), so the access token it
+    was called with, valid until it expires, is refused here.
     """
     if credentials is None:
         raise AuthenticationError("missing_token")
