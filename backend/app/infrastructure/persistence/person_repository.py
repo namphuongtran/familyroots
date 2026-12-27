@@ -38,7 +38,8 @@ _SEARCH_SQL = """
       AND p.is_deleted = false
       AND (
           public.f_unaccent(p.full_name) ILIKE '%' || public.f_unaccent(:q_like) || '%' ESCAPE '\\'
-          OR public.f_unaccent(p.birth_name) ILIKE '%' || public.f_unaccent(:q_like) || '%' ESCAPE '\\'
+          OR public.f_unaccent(p.birth_name)
+             ILIKE '%' || public.f_unaccent(:q_like) || '%' ESCAPE '\\'
       )
     ORDER BY similarity(public.f_unaccent(p.full_name), public.f_unaccent(:q)) DESC
     LIMIT :lim

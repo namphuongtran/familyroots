@@ -11,7 +11,6 @@ the counted auth routes (`counted_paths` in app/main.py) — keep total requests
 those routes low. GET /auth/me spends nothing since #280.
 """
 
-import json
 import time
 import uuid
 from collections.abc import Iterator
@@ -31,10 +30,11 @@ from app.core.database import get_db, get_system_db
 from app.main import create_app
 
 
-def _public_jwk(pem: str) -> dict:
+def _public_jwk(pem: str) -> dict[str, Any]:
     """RS256 public JWK for a PEM, as a plain dict."""
     key = serialization.load_pem_public_key(pem.encode())
-    return json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key))
+    assert isinstance(key, rsa.RSAPublicKey)
+    return jwt.algorithms.RSAAlgorithm.to_jwk(key, as_dict=True)
 
 
 pytestmark = pytest.mark.integration

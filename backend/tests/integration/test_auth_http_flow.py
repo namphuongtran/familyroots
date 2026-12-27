@@ -13,7 +13,6 @@ JWK is injected into the JWKS cache, so ``verify_supabase_token`` runs for real
 (algorithm selection, audience, issuer, expiry).
 """
 
-import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
@@ -41,10 +40,11 @@ from app.infrastructure.dependencies import get_identity_provider
 from app.main import create_app
 
 
-def _public_jwk(pem: str) -> dict:
+def _public_jwk(pem: str) -> dict[str, Any]:
     """RS256 public JWK for a PEM, as a plain dict."""
     key = serialization.load_pem_public_key(pem.encode())
-    return json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key))
+    assert isinstance(key, rsa.RSAPublicKey)
+    return jwt.algorithms.RSAAlgorithm.to_jwk(key, as_dict=True)
 
 
 _KID = "test-key-1"
