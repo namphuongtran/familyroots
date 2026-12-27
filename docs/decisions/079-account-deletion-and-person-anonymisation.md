@@ -6,6 +6,11 @@ Accepted (2026-11-21), resolving issue #333, the technical part of #322. **This 
 code it records**: `DELETE /api/v1/auth/me`, `POST /api/v1/persons/{id}/anonymise`, and a draft
 privacy notice page in the web app. No migration.
 
+**Amended 2026-12-27 (#453)**: § 1's order changed so that no database connection is held
+across the provider call ([ADR-028](028-no-external-io-holding-db-connection.md)), and a
+deletion now leaves a tombstone that refuses a still-valid access token. The dated amendment
+is at the end of § 1. Still no migration.
+
 The legal part stays open on #322: who the data controller is, and the final notice text. The
 web page carries a "Bản nháp — cần rà soát pháp lý" banner until #322 closes.
 
@@ -65,6 +70,120 @@ invitation accept ([ADR-048](048-invitation-accept-runs-on-the-system-session.md
 (`IdentityUnavailableError` → 503). That closes the one window the order above leaves: a commit
 that fails after the provider deletion. A retry, with the access token still valid, finds the
 provider account gone, proceeds, and completes the row deletion.
+
+> **Amendment (2026-12-27, #453).** Steps 2 to 5 above are replaced, and so is "before the
+> commit" in the paragraph above. That order held the admin-row lock and two pooled connections
+> through the provider call, which [ADR-028](028-no-external-io-holding-db-connection.md)
+> forbids, and this ADR had not weighed the two against each other.
+>
+> **Measured 2026-12-27 on `main` at `533d019`**, read from Postgres while a fake provider call
+> was in flight: 2 sessions `idle in transaction`, and `SELECT … FOR UPDATE NOWAIT` on the
+> clan's role rows refused. One session is the handler's. The other is the request session:
+> `get_current_user` reads `is_active` on `get_db`, the handler works on `get_system_db`, so
+> nothing the handler commits ends that first transaction.
+>
+> **The order now.**
+>
+> 0. The handler rolls back the request session, which ends the transaction the gate's read
+>    opened.
+> 1. Lock and check, as before. Refusal writes nothing.
+> 2. **The user steps down.** Every approved `admin` row of theirs becomes `viewer`. The handler
+>    commits, which releases the lock.
+> 3. `IdentityProvider.delete_user`, with no connection held.
+> 4. The admin sets are locked and read once more, the rows are deleted, the tombstone is
+>    written, and the audit row commits with them. The audit row is unchanged, unless that
+>    second look finds a clan ("What this costs" below).
+>
+> **Why step down first.** The lock was what made two admins of one clan, deleting at once,
+> serialize so that the second is refused. Once the lock is released before the provider call,
+> a check made earlier says nothing about the moment the rows go. The step-down takes the user
+> out of every admin count before the lock is released, in the column `lock_admin_count` and
+> `lock_clans_where_sole_admin` already read. A co-admin's demotion, removal or own deletion
+> during the provider call is then judged against a set that no longer holds the user. No
+> reader changed. `viewer` is the lowest role, so a request that dies in the gap leaves the
+> least behind.
+>
+> **A provider failure undoes it.** `restore_admin_roles` sets `admin` back on exactly the rows
+> stepped down, and only on a row nobody has written since. It matches the row's id together
+> with the `updated_at` the step-down gave it, and every UPDATE of a role row through
+> SQLAlchemy moves `updated_at`. A role another admin set in the gap therefore stands, `viewer`
+> included. The person gets 503 with every other row as it was.
+>
+> **Matching on `role = 'viewer'` alone did not hold that**, and the first version of this
+> amendment did exactly that. `change_role_if` writes even when the role does not change, so a
+> co-admin who sets the person to `viewer` during the provider call gets a 200 and leaves the
+> row reading what the step-down had already written. Measured 2026-12-27 with that match
+> planted: the co-admin's `PATCH /clans/me/users/{id}/role` answered 200, the provider call
+> failed, and the row read `admin`, where the co-admin had set `viewer`. Found by the automated
+> security review of the first push.
+>
+> **The tombstone.** `delete_account_rows` deletes the `user_profiles` row and inserts a new one
+> under the same id in the same transaction: email `<id>@deleted.invalid`, no name, no person
+> link, platform role `user`, `is_active = false`. The delete still runs, so the foreign keys
+> act as they did. `get_current_user` already refuses `is_active = false` with **403
+> `account_deactivated`** on every authenticated route. An access token issued before the
+> deletion gets that answer until it expires, and `ensure_user_profile` is never reached. No
+> migration, no new table, and no new query on the request path. The two statements run under
+> the advisory lock `ensure_profile_row` takes, so no reader finds the id without a row.
+>
+> **What this costs, stated plainly.**
+>
+> - **A deleted account leaves a row holding its id and the time of deletion.** The
+>   `account.delete` audit row already kept the id. #322's notice text should say an
+>   identifier is kept.
+> - **`account_deactivated` now also means "deleted".** A client cannot tell the two apart. It
+>   does the same thing for both: clear the session.
+> - **A request that dies between steps 2 and 3** leaves the person a `viewer` where they were
+>   an admin. Every such clan has another admin, by step 1. A retry completes the deletion.
+> - **If the undo itself fails**, the person stays a `viewer` and the failure is logged with the
+>   ids. They still get the provider's 503. No test plants this.
+> - **A provider error that hides a deletion that did happen**, such as a lost response, gets
+>   the undo too, and leaves an `admin` row whose account is gone. The rollback did the same
+>   before this amendment, and the remedy is the same: a retry with the token still valid.
+> - **During the provider call a co-admin's own attempt to leave is refused as the last
+>   admin**, even though the first deletion may yet fail. They retry.
+> - **The gap can still leave a clan without an admin, and the deletion then reports it instead
+>   of refusing.** Measured 2026-12-27 through the role route: while the provider call was in
+>   flight, a co-admin promoted the person back to `admin` and then stepped down themselves.
+>   Both answered 200, because at each moment the clan had another admin. The lock ruled this
+>   out before this amendment: the co-admin's step-down waited for it and was then refused. By
+>   step 4 the provider account is gone, so a refusal would leave rows nobody can sign in to
+>   delete. Step 4 instead reads the admin sets again under the lock, writes
+>   `clans_left_without_admin` into the `account.delete` audit row, and logs an error with the
+>   ids. No route gives a clan an admin from outside it (`app/api/v1/platform_admin.py` lists,
+>   suspends and reactivates), so the repair is a role row written by hand. It takes the clan's
+>   own co-admin, acting twice inside one provider call.
+> - **Closing that gap needs a state that says a deletion is under way**, read by role changes,
+>   approval, invitation accept and onboarding, with a column, a migration, and an expiry for a
+>   request that died. Not built here. #462 holds the decision.
+> - **The step-down and its undo write no audit row.** A completed deletion is recorded by
+>   `account.delete`, and a failed one leaves no trace, as before. A request that dies in the gap
+>   therefore leaves a role change that nothing recorded.
+> - **`updated_at` is the writer's transaction start**, `now()` in Postgres. Two writers that
+>   start in the same microsecond read as one version, and a raw `UPDATE` that leaves the column
+>   alone is invisible to the undo. No such writer exists in `app/` today.
+> - **A request of the person's own that is in flight when the rows go** is not refused by the
+>   gate, which it has already passed. An onboarding in that position can still write a clan and
+>   a role row under the tombstone's id. Before this amendment the same request wrote a fresh
+>   profile. Read at source (`app/application/auth/command_handler.py`, the `create` branch of
+>   onboarding), not measured. Not closed here: `ensure_profile_row` is shared with `POST /register`, where a
+>   refusal for an inactive row would say that an account exists
+>   ([ADR-021](021-non-enumerating-auth-surfaces.md)).
+>
+> **Rejected here.**
+>
+> - **Check, call the provider, check again, and refuse if the second check fails.** Without the
+>   step-down, the second check fails whenever a co-admin left during the call, with the
+>   provider account already gone. That leaves either a clan with no admin, or rows nobody can
+>   sign in to delete. Step 4's second look is not this: the step-down is what holds the
+>   invariant, and the look only reports the one path around it.
+> - **A `deleted_accounts` table.** A migration, an RLS decision under
+>   [ADR-066](066-the-application-database-lives-in-the-supabase-project.md)'s amendment, and a
+>   second read in the gate, for the answer the existing row and gate already give.
+> - **Scrub the profile row in place.** The cascades from `user_fcm_tokens`, `identity_claims`
+>   and `user_clan_roles` would stop firing, and each would need its own delete.
+> - "Commit first, then delete the provider account" stays rejected, for the reason under
+>   "Alternatives considered".
 
 ### 2. A clan admin anonymises a person: `POST /persons/{id}/anonymise`
 
@@ -135,9 +254,10 @@ data controller: that is #322's decision.
 - **A person shared by two clans** is anonymised for both: a person row is global and the route
   scopes by membership, as `PATCH` and `DELETE` do.
 - **An access token issued before the deletion still verifies until it expires** (Supabase's
-  default is one hour). A request in that window provisions a fresh, empty profile row through
-  `ensure_user_profile`, with the email from the token and no clan. A client must sign out on
-  200. A tombstone that refuses a deleted `sub` would close it; it is not built here.
+  default is one hour). Until 2026-12-27 a request in that window provisioned a fresh, empty
+  profile row through `ensure_user_profile`, with the email from the token and no clan.
+  **Closed by #453**: the tombstone in § 1's amendment refuses it with 403
+  `account_deactivated`. A client still signs out on 200.
 - **Backups**: the nightly dump and its B2 copy keep a deleted account's rows until they age out
   ([ADR-073](073-the-off-provider-dump-copy-lives-in-backblaze-b2-encrypted-with-age.md)'s
   retention). A restore brings them back.
@@ -151,6 +271,15 @@ data controller: that is #322's decision.
   tokens and profile are gone; the linked person stays; the audit row carries no email or name;
   the last admin is refused with nothing deleted; a co-admin may delete; a provider outage
   leaves every row. Real `RlsSession` for `get_db`, privileged `get_system_db`.
+  **Since #453** it signs real RS256 tokens, so the gate runs, and it also holds: a token issued
+  before the deletion is refused and no row holds the email again; while the provider call is
+  in flight Postgres shows no session of the request `idle in transaction` and the clan's role
+  rows lock without waiting; a co-admin who deletes in that gap gets the 409; an outage leaves
+  every role reading as it did, and a retry then completes; a `viewer` a co-admin sets through
+  the role route during a failed deletion stays `viewer` while the person's other admin row is
+  restored; a clan the gap left without an admin is named in the audit row, and the ordinary
+  audit row has exactly `profile_removed` and `clan_ids`. Its header records the eight planted
+  defects and what each read.
 - `tests/integration/test_person_anonymisation.py`: the H4 family read through `GET /tree`
   before and after; fields cleared at the row; edges intact; đời unchanged for every node; editor
   refused; another clan's admin gets 404. Negative controls (edges dropped, gender cleared) are

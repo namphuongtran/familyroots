@@ -25,6 +25,10 @@ handler call. Code: `backend/app/core/security.py`, `app/core/permissions.py`,
    subsequent authenticated call re-checks here. Accepted consequence: a
    deactivated user cannot call `POST /auth/logout` either (403) — their
    refresh token stays live at Supabase but is useless against the API.
+   **A deleted account reads the same.** `DELETE /auth/me` leaves an inactive
+   tombstone row under the `sub` (ADR-079, amended 2026-12-27 by #453), so the
+   access token it was called with is refused here until it expires, and step 2
+   never provisions a profile for it.
 2. `ensure_user_profile` — **lazy upsert** of `user_profiles` on first sight of a
    user (no Supabase webhook dependency), through `ensure_profile_row`, the one writer
    of a new row (also used by register, onboard and invitation accept). A row outlives

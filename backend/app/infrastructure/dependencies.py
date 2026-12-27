@@ -194,6 +194,7 @@ def get_identity_provider() -> IdentityProvider:
 
 def get_account_deletion_handler(
     db: AsyncSession = Depends(get_system_db),
+    request_db: AsyncSession = Depends(get_db),
     identity: IdentityProvider = Depends(get_identity_provider),
 ) -> AccountDeletionHandler:
     """``DELETE /auth/me`` (ADR-079), on the privileged session.
@@ -203,9 +204,15 @@ def get_account_deletion_handler(
     the request role with no ``app.clan_id`` the last-admin lock would see no row and
     the role delete would remove none. Every statement the repository runs keys on the
     JWT ``sub``, so the account itself is the scope, as the token is for invitation
-    accept (ADR-048)."""
+    accept (ADR-048).
+
+    ``request_db`` is the session ``get_current_user`` read ``is_active`` on, which
+    left a transaction open there. The handler rolls it back first, so neither
+    session holds a connection through the provider call (ADR-028)."""
     uow = SqlAlchemyUnitOfWork(db, create_event_dispatcher(db))
-    return AccountDeletionHandler(SqlAlchemyAccountRepository(db), uow, identity)
+    return AccountDeletionHandler(
+        SqlAlchemyAccountRepository(db), uow, identity, request_db.rollback
+    )
 
 
 def get_auth_command_handler(

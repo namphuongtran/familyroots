@@ -369,7 +369,7 @@ Local cache of Supabase Auth user data. Mapped 1:1 to a real-world Identity via 
 | `avatar_url` | VARCHAR(500) | | Ảnh đại diện tài khoản |
 | `language` | VARCHAR(10) | DEFAULT 'vi' | Ngôn ngữ giao diện |
 | `timezone` | VARCHAR(50) | DEFAULT 'Asia/Ho_Chi_Minh' | Múi giờ |
-| `is_active` | BOOLEAN | DEFAULT true | Tài khoản còn hoạt động không |
+| `is_active` | BOOLEAN | DEFAULT true | Tài khoản còn hoạt động không. `false` blocks every authenticated request (403 `account_deactivated`). Also `false` on the tombstone row `DELETE /auth/me` leaves under a deleted account's id: email `<id>@deleted.invalid`, no name, no person link (ADR-079, amended 2026-12-27) |
 | `platform_role` | VARCHAR(50) | DEFAULT 'user' | Quyền trên toàn hệ thống (`user` | `super_admin`) |
 | `person_id` | UUID | FK → persons.id (SET NULL) | UNIQUE. Canonical link to person / Link định danh với nhân vật trong gia phả. |
 | `last_login_at` | TIMESTAMPTZ | | Lần đăng nhập cuối |
