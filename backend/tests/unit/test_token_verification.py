@@ -1,6 +1,6 @@
 """verify_supabase_token must reject tokens with a wrong issuer."""
 
-import json
+from typing import Any
 
 import jwt
 import pytest
@@ -11,10 +11,11 @@ from app.core import security
 from app.core.config import settings
 
 
-def _public_jwk(pem: str) -> dict:
+def _public_jwk(pem: str) -> dict[str, Any]:
     """RS256 public JWK for a PEM, as a plain dict."""
     key = serialization.load_pem_public_key(pem.encode())
-    return json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key))
+    assert isinstance(key, rsa.RSAPublicKey)
+    return jwt.algorithms.RSAAlgorithm.to_jwk(key, as_dict=True)
 
 
 def _make_keypair_and_jwk():

@@ -9185,7 +9185,7 @@ export interface operations {
     list_my_claims_api_v1_claims_get: {
         parameters: {
             query?: {
-                /** @description Filter by status (e.g., PENDING) */
+                /** @description Filter by status: PENDING, APPROVED, REJECTED or CANCELLED */
                 status?: string | null;
                 cursor?: string | null;
                 limit?: number;
@@ -9320,7 +9320,7 @@ export interface operations {
     list_clan_claims_api_v1_clans__clan_id__claims_get: {
         parameters: {
             query?: {
-                /** @description Filter by status (e.g., PENDING) */
+                /** @description Filter by status: PENDING, APPROVED, REJECTED or CANCELLED */
                 status?: string | null;
                 cursor?: string | null;
                 limit?: number;
