@@ -1188,15 +1188,28 @@ the old and new configs start the same servers, so neither failure reads on this
 
 For a package that only another package depends on, Dependabot runs
 `pnpm update <name>@<version> --lockfile-only --no-save -r`. On pnpm 10.6.0 that exits 0 and changes
-nothing, so the run ends in `security_update_not_possible` and no pull request opens. Adding a
+nothing, so the run ends in `security_update_not_possible` and no pull request opens. pnpm 10.34.10,
+the newest 10.x on 2026-12-27, does the same. Adding a
 `pnpm-workspace.yaml` does not help: the command then moves unrelated packages and still not the
 named one. A red Dependabot run for `/web` therefore means "raise it by hand":
 
 1. Put `"<name>@<major>": "<patched range>"` in `pnpm.overrides` in `package.json`, and run
    `pnpm install --lockfile-only`.
 2. Take the override out and run it again. The lockfile keeps the patched version when the parent's
-   own range admits it. Read the lockfile diff: `undici` held, `semver@7` went back because
-   `dependency-cruiser@18.1.0` pins `7.8.5`, and the override never moved `vite` at all.
+   own range admits it. Read the lockfile diff: `undici` held.
+
+Two cases do not hold, and each needs one more temporary edit in step 1 (2026-12-27):
+
+- **The parent pins the old version exactly.** Raise the parent in the same install. A transitive
+  parent takes an override: `@redocly/openapi-core@1.34.18` pins `js-yaml@4.3.0`. A direct one takes
+  its exact version in `devDependencies`: `dependency-cruiser` pins `semver@7.8.5` up to 18.7.1.
+  `pnpm update <parent>` is the wider tool: it takes the newest version in range and moved 41
+  packages, where pinning the lowest patched parent moved 24.
+- **The package is installed as a peer.** An override did not move `vite`, keyed `vite` or
+  `vite@8`, and `vitest` lists it under `peerDependencies`. Its exact version in `devDependencies`
+  did.
+
+Step 2 restores `package.json` whole, so only the lockfile changes.
 
 **One override stays: `@sentry/bundler-plugins>glob`.** Sentry 10 asks for `glob@^13.0.6`, every
 `glob@13` asks for `minimatch@^10`, and no patched `minimatch@10` exists. Delete the override when
