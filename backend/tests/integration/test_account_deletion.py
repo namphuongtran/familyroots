@@ -25,13 +25,18 @@ Negative controls run 2026-11-21, each seen to fail and then reverted:
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import jwt
+import psycopg
 import pytest
 import sqlalchemy as sa
-from fastapi import Header
+from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -40,9 +45,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+import app.core.security as security_module
 from app.core.database import RlsSession, get_db, get_system_db
 from app.core.rls import set_request_clan_id
-from app.core.security import get_current_user
 from app.domain.auth.identity_provider import IdentityUnavailableError
 from app.infrastructure.dependencies import get_identity_provider
 from app.main import create_app
@@ -50,11 +55,35 @@ from app.main import create_app
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+# Every connection of this module carries this name, so a reading of
+# ``pg_stat_activity`` counts the sessions of the request under test and nothing a
+# neighbouring module left behind.
+_APPLICATION_NAME = "account-deletion-test"
+
+_KID = "account-deletion-test-key"
+_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
 @pytest.fixture()
 async def engine(migrated_db_url: str) -> AsyncGenerator[AsyncEngine]:
-    eng = create_async_engine(migrated_db_url)
+    eng = create_async_engine(
+        migrated_db_url, connect_args={"application_name": _APPLICATION_NAME}
+    )
     yield eng
     await eng.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _signing_keys() -> Generator[None]:
+    """Prime the JWKS cache with this module's key, so ``verify_supabase_token`` and
+    the gate behind it run for real on every request."""
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(_PRIVATE_KEY.public_key(), as_dict=True)
+    jwk.update({"kid": _KID, "use": "sig", "alg": "RS256"})
+    old = security_module._jwks_cache, security_module._jwks_cache_time
+    security_module._jwks_cache = {"keys": [jwk]}
+    security_module._jwks_cache_time = time.monotonic()
+    yield
+    security_module._jwks_cache, security_module._jwks_cache_time = old
 
 
 @pytest.fixture(autouse=True)
@@ -65,13 +94,21 @@ def _reset_clan_context() -> Generator[None]:
 
 
 class _FakeIdentity:
-    """Records ``delete_user``; ``fail`` makes the provider unreachable."""
+    """Records ``delete_user``; ``fail`` makes the provider unreachable.
+
+    ``in_flight`` runs once, while the call is in the air. That is where a test reads
+    what the request holds at that moment, or sends a second request into the gap."""
 
     def __init__(self) -> None:
         self.deleted: list[str] = []
         self.fail = False
+        self.in_flight: Callable[[], Awaitable[None]] | None = None
 
     async def delete_user(self, user_id: str) -> None:
+        if self.in_flight is not None:
+            # One shot: a request sent from inside the probe must not run it again.
+            probe, self.in_flight = self.in_flight, None
+            await probe()
         if self.fail:
             raise IdentityUnavailableError("provider down")
         self.deleted.append(user_id)
@@ -98,15 +135,8 @@ async def http(engine: AsyncEngine, identity: _FakeIdentity) -> AsyncGenerator[A
         async with system_factory() as session:
             yield session
 
-    async def _override_current_user(
-        authorization: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        assert authorization is not None, "test client must send an Authorization header"
-        return {"sub": authorization.removeprefix("Bearer ")}
-
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_system_db] = _override_system_db
-    app.dependency_overrides[get_current_user] = _override_current_user
     app.dependency_overrides[get_identity_provider] = lambda: identity
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
@@ -126,6 +156,10 @@ async def _clan(engine: AsyncEngine) -> uuid.UUID:
     return cid
 
 
+def _email(user_id: uuid.UUID) -> str:
+    return f"acct-{user_id.hex[:10]}@example.com"
+
+
 async def _user(engine: AsyncEngine, *, person_id: uuid.UUID | None = None) -> uuid.UUID:
     uid = uuid.uuid4()
     async with engine.begin() as conn:
@@ -134,7 +168,7 @@ async def _user(engine: AsyncEngine, *, person_id: uuid.UUID | None = None) -> u
                 "INSERT INTO user_profiles (id, email, display_name, person_id) "
                 "VALUES (:id, :e, 'Người Dùng', :p)"
             ),
-            {"id": uid, "e": f"acct-{uid.hex[:10]}@example.com", "p": person_id},
+            {"id": uid, "e": _email(uid), "p": person_id},
         )
         await conn.execute(
             sa.text(
@@ -184,9 +218,15 @@ async def _count(engine: AsyncEngine, sql: str, **params: Any) -> int:
 
 
 async def _rows_of(engine: AsyncEngine, user_id: uuid.UUID) -> dict[str, int]:
+    """``profile`` counts rows that still carry the account: its email, its name or the
+    right to sign in. The tombstone a deletion leaves carries none of the three."""
     return {
         "profile": await _count(
-            engine, "SELECT count(*) FROM user_profiles WHERE id = :u", u=user_id
+            engine,
+            "SELECT count(*) FROM user_profiles WHERE id = :u "
+            "AND (is_active OR email = :e OR display_name IS NOT NULL)",
+            u=user_id,
+            e=_email(user_id),
         ),
         "roles": await _count(
             engine, "SELECT count(*) FROM user_clan_roles WHERE user_id = :u", u=user_id
@@ -197,8 +237,61 @@ async def _rows_of(engine: AsyncEngine, user_id: uuid.UUID) -> dict[str, int]:
     }
 
 
+async def _profile_row(engine: AsyncEngine, user_id: uuid.UUID) -> tuple[Any, ...] | None:
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                sa.text(
+                    "SELECT email, display_name, person_id, is_active, platform_role "
+                    "FROM user_profiles WHERE id = :u"
+                ),
+                {"u": user_id},
+            )
+        ).one_or_none()
+    return None if row is None else tuple(row)
+
+
+async def _roles_of(engine: AsyncEngine, user_id: uuid.UUID) -> list[tuple[Any, ...]]:
+    async with engine.connect() as conn:
+        rows = await conn.execute(
+            sa.text(
+                "SELECT clan_id, role, is_approved FROM user_clan_roles "
+                "WHERE user_id = :u ORDER BY clan_id"
+            ),
+            {"u": user_id},
+        )
+        return [tuple(r) for r in rows]
+
+
+async def _approved_admins(engine: AsyncEngine, clan_id: uuid.UUID) -> int:
+    return await _count(
+        engine,
+        "SELECT count(*) FROM user_clan_roles WHERE clan_id = :c AND role = 'admin' "
+        "AND is_approved",
+        c=clan_id,
+    )
+
+
 def _auth(user_id: uuid.UUID) -> dict[str, str]:
-    return {"Authorization": f"Bearer {user_id}"}
+    """A real RS256 access token for ``user_id``, valid for an hour, as Supabase's
+    are. It carries the email and the name, which is what a re-provisioned profile
+    would be written from."""
+    now = datetime.now(UTC)
+    token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "email": _email(user_id),
+            "aud": "authenticated",
+            "iss": f"{security_module.settings.SUPABASE_URL.rstrip('/')}/auth/v1",
+            "iat": now,
+            "exp": now + timedelta(hours=1),
+            "user_metadata": {"full_name": "Người Dùng"},
+        },
+        _PRIVATE_KEY,
+        algorithm="RS256",
+        headers={"kid": _KID},
+    )
+    return {"Authorization": f"Bearer {token}"}
 
 
 # ── the readings ──────────────────────────────────────────────────────────────
@@ -315,15 +408,175 @@ async def test_an_admin_with_a_co_admin_may_delete_and_the_clan_keeps_one(
 async def test_a_provider_failure_leaves_every_row_in_place(
     engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
 ) -> None:
-    """The provider call comes before the commit, so an outage rolls the rows back and
-    the person can retry, rather than losing their memberships while keeping a sign-in
-    account that leads nowhere."""
-    clan = await _clan(engine)
-    user = await _user(engine)
-    await _role(engine, clan, user, "viewer")
+    """An outage at the provider leaves the account as it was, so the person can retry,
+    rather than losing their memberships while keeping a sign-in account that leads
+    nowhere. The person is an admin beside a co-admin, and a viewer elsewhere, so
+    whatever the request wrote before the provider call is on trial: every role must
+    read exactly as it did, the viewer row included."""
+    clan, other_clan = await _clan(engine), await _clan(engine)
+    user, other = await _user(engine), await _user(engine)
+    await _role(engine, clan, user, "admin")
+    await _role(engine, clan, other, "admin")
+    await _role(engine, other_clan, other, "admin")
+    await _role(engine, other_clan, user, "viewer")
+    roles_before = await _roles_of(engine, user)
+    profile_before = await _profile_row(engine, user)
+    assert sorted(r[1] for r in roles_before) == ["admin", "viewer"]
     identity.fail = True
 
     resp = await http.delete("/api/v1/auth/me", headers=_auth(user))
 
     assert resp.status_code == 503, resp.text
-    assert await _rows_of(engine, user) == {"profile": 1, "roles": 1, "tokens": 1}
+    assert await _rows_of(engine, user) == {"profile": 1, "roles": 2, "tokens": 1}
+    assert await _roles_of(engine, user) == roles_before
+    assert await _profile_row(engine, user) == profile_before
+    assert (
+        await _count(
+            engine,
+            "SELECT count(*) FROM audit_logs WHERE action = 'account.delete' AND actor_id = :u",
+            u=user,
+        )
+        == 0
+    )
+
+
+async def test_a_provider_failure_then_a_retry_ends_with_the_account_fully_deleted(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """#453: a failed attempt must leave nothing that stops the next one."""
+    clan = await _clan(engine)
+    user, other = await _user(engine), await _user(engine)
+    await _role(engine, clan, user, "admin")
+    await _role(engine, clan, other, "admin")
+    identity.fail = True
+
+    failed = await http.delete("/api/v1/auth/me", headers=_auth(user))
+    assert failed.status_code == 503, failed.text
+
+    identity.fail = False
+    retried = await http.delete("/api/v1/auth/me", headers=_auth(user))
+
+    assert retried.status_code == 200, retried.text
+    assert identity.deleted == [str(user)]
+    assert await _rows_of(engine, user) == {"profile": 0, "roles": 0, "tokens": 0}
+    assert await _approved_admins(engine, clan) == 1
+    assert (
+        await _count(
+            engine,
+            "SELECT count(*) FROM audit_logs WHERE action = 'account.delete' AND actor_id = :u",
+            u=user,
+        )
+        == 1
+    )
+
+
+async def test_a_token_issued_before_the_deletion_cannot_bring_the_profile_back(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """#453. The access token the person deleted with stays valid for up to an hour: it
+    is verified against the JWKS, not at the provider. A role-gated route sits on
+    ``ensure_user_profile``, which writes a profile for a ``sub`` it has no row for, from
+    the token's email and name. So the deletion leaves a tombstone under the id, and the
+    gate refuses the token."""
+    clan = await _clan(engine)
+    admin = await _user(engine)
+    await _role(engine, clan, admin, "admin")
+    user = await _user(engine)
+    await _role(engine, clan, user, "editor")
+
+    deleted = await http.delete("/api/v1/auth/me", headers=_auth(user))
+    assert deleted.status_code == 200, deleted.text
+
+    # GET /platform/clans sits on ensure_user_profile, the writer of a missing row.
+    after = await http.get("/api/v1/platform/clans", headers=_auth(user))
+
+    assert after.status_code == 403, after.text
+    assert after.json()["error"]["code"] == "account_deactivated"
+    # Nothing of the account came back: no row holds its email, and the one row left
+    # under its id is the tombstone.
+    assert (
+        await _count(engine, "SELECT count(*) FROM user_profiles WHERE email = :e", e=_email(user))
+        == 0
+    )
+    assert await _profile_row(engine, user) == (f"{user}@deleted.invalid", None, None, False, "user")
+    assert await _rows_of(engine, user) == {"profile": 0, "roles": 0, "tokens": 0}
+
+
+async def test_nothing_is_held_while_the_provider_call_is_in_flight(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """#453, ADR-028. Read from Postgres while the provider call is in the air: no
+    session of this request sits idle in a transaction, the request session the gate
+    read on included, and another connection can lock every role row of the clan
+    without waiting, which is what a concurrent role change or removal has to do."""
+    clan = await _clan(engine)
+    user, other = await _user(engine), await _user(engine)
+    await _role(engine, clan, user, "admin")
+    await _role(engine, clan, other, "admin")
+    seen: dict[str, Any] = {}
+
+    async def _read_what_is_held() -> None:
+        async with engine.connect() as conn:
+            seen["idle_in_transaction"] = (
+                await conn.execute(
+                    sa.text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE application_name = :n AND pid <> pg_backend_pid() "
+                        "AND state LIKE 'idle in transaction%'"
+                    ),
+                    {"n": _APPLICATION_NAME},
+                )
+            ).scalar_one()
+            try:
+                await conn.execute(
+                    sa.text("SELECT id FROM user_clan_roles WHERE clan_id = :c FOR UPDATE NOWAIT"),
+                    {"c": clan},
+                )
+                seen["role_rows"] = "free"
+            except sa.exc.DBAPIError as exc:
+                if not isinstance(exc.orig, psycopg.errors.LockNotAvailable):
+                    raise
+                seen["role_rows"] = "locked"
+            await conn.rollback()
+
+    identity.in_flight = _read_what_is_held
+    resp = await http.delete("/api/v1/auth/me", headers=_auth(user))
+
+    assert resp.status_code == 200, resp.text
+    assert seen == {"idle_in_transaction": 0, "role_rows": "free"}
+
+
+async def test_a_co_admin_who_deletes_while_the_first_is_at_the_provider_is_refused(
+    engine: AsyncEngine, http: AsyncClient, identity: _FakeIdentity
+) -> None:
+    """The port's promise, kept without the lock: two admins of one clan deleting at
+    once serialize, and the second is refused with nothing of theirs deleted. The second
+    request is sent while the first one's provider call is in the air, the widest gap
+    there is."""
+    clan = await _clan(engine)
+    first, second = await _user(engine), await _user(engine)
+    await _role(engine, clan, first, "admin")
+    await _role(engine, clan, second, "admin")
+    seen: dict[str, Any] = {}
+
+    async def _the_second_admin_deletes_too() -> None:
+        try:
+            answer = await asyncio.wait_for(
+                http.delete("/api/v1/auth/me", headers=_auth(second)), timeout=5
+            )
+        except TimeoutError:
+            # A lock held across the provider call: the second waits for the first,
+            # which is waiting here for the second.
+            seen["second"] = "waited on a lock the first request holds"
+            return
+        seen["second"] = (answer.status_code, answer.json().get("error", {}).get("code"))
+
+    identity.in_flight = _the_second_admin_deletes_too
+    resp = await http.delete("/api/v1/auth/me", headers=_auth(first))
+
+    assert resp.status_code == 200, resp.text
+    assert seen["second"] == (409, "account.last_admin_transfer_first")
+    assert identity.deleted == [str(first)]
+    assert await _rows_of(engine, second) == {"profile": 1, "roles": 1, "tokens": 1}
+    assert await _roles_of(engine, second) == [(clan, "admin", True)]
+    assert await _approved_admins(engine, clan) == 1
