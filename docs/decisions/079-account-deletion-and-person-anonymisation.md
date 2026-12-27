@@ -155,7 +155,7 @@ provider account gone, proceeds, and completes the row deletion.
 >   own co-admin, acting twice inside one provider call.
 > - **Closing that gap needs a state that says a deletion is under way**, read by role changes,
 >   approval, invitation accept and onboarding, with a column, a migration, and an expiry for a
->   request that died. Not built here. It is a decision of its own.
+>   request that died. Not built here. #462 holds the decision.
 > - **The step-down and its undo write no audit row.** A completed deletion is recorded by
 >   `account.delete`, and a failed one leaves no trace, as before. A request that dies in the gap
 >   therefore leaves a role change that nothing recorded.
