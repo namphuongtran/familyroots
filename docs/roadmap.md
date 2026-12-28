@@ -25,6 +25,9 @@ missing is a written reason, and writing one is a decision that would get an ADR
 **One real Vietnamese clan uses the web app for real data.** Chosen by the maintainer on 2026-08-13.
 Mobile M1 through M4 lands after that, and only mobile's device-walk unblock is on the critical path.
 
+**Sharpened by the maintainer on 2026-12-28:** the first clan is one the maintainer knows, invited
+and not charged. Opening sign-up to any clan, and charging, come after it.
+
 That target is what orders the milestones below. A different target reorders them: shipping both
 clients together would put mobile M1 alongside the web slices and add store-release work, and a
 dogfood-only target would drop the polish and keep the isolation and backup work.
@@ -39,12 +42,14 @@ dogfood-only target would drop the polish and keep the isolation and backup work
 | **M2** runs the web slices in the spec's own order | The sequence is already decided and dated: auth, persons, relationships, tree, events, documents, then admin. Each pull request migrates its slice **and** deletes the matching legacy code | [web architecture spec, lines 208-219](superpowers/specs/2026-08-02-web-architecture-observability-design.md) |
 | Inside **M2**, auth is first and persons is second | Auth gives every later slice a trustworthy clan context. Persons is the reference slice the other five copy, so no later slice can be planned until it lands | [web architecture spec, lines 211-212](superpowers/specs/2026-08-02-web-architecture-observability-design.md) |
 | Inside **M2**, the tree slice is last among the read slices | It is the heaviest: XYFlow plus the tree read-model plus performance on a clan of several thousand people. Scheduled once the pattern is stable | [web architecture spec, line 258](superpowers/specs/2026-08-02-web-architecture-observability-design.md) |
+| **M2.5**, the first clan's journey on the web, after **M2** and alongside **M3** | The seven slices migrated the screens that existed, and three steps of a new clan's first day had no screen at all: choosing the thủy tổ, recording a giỗ, and inviting a relative. Read at source on 2026-12-27, at `5f1edd7`. It runs alongside M3 because neither waits on the other | [#464](https://github.com/namphuongtran/familyroots/issues/464) |
 | **M3**, deploy and operate, before real data arrives | **Not verified.** No source read on 2026-08-13 orders the restore drill against the first real clan. The reasoning is the maintainer's: a backup nobody has restored is not a backup | |
+| **M3.5**, the first real clan, after **M2.5** and **M3** and before **M4** | The maintainer's decision of 2026-12-28: one invited clan, not charged, on the web. Its data arrives only after the journey of M2.5 works and the backup of M3 has been restored once | [#467](https://github.com/namphuongtran/familyroots/issues/467) |
 | **M4**, mobile M1 through M4, after the web slices | The maintainer's decision of 2026-08-13, from the target above. **Not verified** as a technical constraint: nothing makes mobile depend on the web app | |
 | Inside **M4**, no mobile milestone is planned before the M0 device walk | M0's own definition of done is "proven on a device". Planning M1 against an unproven spine inherits its mistakes | The mobile M0 device walk, which nobody can run from a terminal in this repository |
 
-**Three of the nine rows say "not verified", and that is the finding rather than a gap in the work.**
-The order is the maintainer's and is real. The reasons behind three of its boundaries are written
+**Two of the eleven rows say "not verified", and that is the finding rather than a gap in the work.**
+The order is the maintainer's and is real. The reasons behind two of its boundaries are written
 down nowhere.
 
 ## Where each milestone stands
@@ -57,11 +62,22 @@ reader knows where to look.
 | **M0** Make the surface verifiable | The colour tokens, the fonts, contrast, the primary-colour decision, dark mode, a gate so the class of defect cannot return, and the 200%-text-scale defect |
 | **M1** Finish clan isolation and the data rules | Row-level security on every clan-owned table, the two privacy toggles (dropped, not enforced: ADR-044, ADR-054), invitation expiry, field-level visibility as the two-field contact rule (ADR-049), edges hidden on read when either person is soft-deleted (ADR-051, which withdrew the cascade), and the first dated restore drill, run on local data (`ops/backup-restore.md`). All six were met by 2026-08-22, read at source on 2026-10-04 in #164. M1 also holds the isolation and data-rule defects found since |
 | **M2** The web slices | Auth, then persons as the reference slice. Relationships, tree, events, documents, and admin follow once persons lands |
-| **M3** Deploy and operate | The Pulumi decision, the monitoring set, and the first restore drill against a production dump (`ops/backup-restore.md`, go-live checklist). Each needs a decision or an environment first |
-| **M4** Mobile M1 to M4 | Triggered by the M0 device walk |
+| **M2.5** The first clan's journey works on the web | The screens a new clan needs on its first day, which the slices did not reach: choosing the thủy tổ, creating and editing an event, creating invitations, a drawer below 1024px, and the Dialog and Toast that the confirm steps need |
+| **M3** Deploy and operate | In two parts since 2026-12-28. Part 1, the release path: the first release through `release.yml`, and the hosted readings that wait for it. Part 2, safe for real data: the off-provider backup and the first restore drill against a production dump (`ops/backup-restore.md`, go-live checklist), the monitoring set, the privacy notice, and the Pulumi decision. Each needs a decision or an environment first |
+| **M3.5** The first real clan | One invited clan enters its real gia phả: how an existing gia phả gets in, how a clan that uses only the web learns a giỗ is coming, finding a person, and taking the data out |
+| **M4** Mobile M1 to M4 | Triggered by the M0 device walk. Android first, and reading before editing (the maintainer, 2026-12-28) |
 
-**Later milestones deliberately carry no open issues.** An issue claims to be actionable today, and
-that claim has to be true. Work whose trigger is not met stays off the board.
+**Later milestones carry open issues, and the label says how far each can be trusted.** Changed by
+the maintainer on 2026-12-28, when the whole route went onto
+[the project board](https://github.com/users/namphuongtran/projects/4). Until then this file said
+that later milestones deliberately carry no open issues, because an issue claims to be actionable
+today and that claim has to be true. The claim now sits in the label, not in the issue's existence.
+`ready-for-agent` and `ready-for-human` still mean actionable today. Work that was seen and is not
+yet specified is filed as `needs-triage` and sits in the board's Backlog: it records what was read,
+with its source, and claims nothing about readiness.
+
+**The board orders the open issues top to bottom.** The decisions still open on the route are the
+tickets of the wayfinder map, [#463](https://github.com/namphuongtran/familyroots/issues/463).
 
 ## The three shapes of blocker, and why they are tracked differently
 
@@ -71,12 +87,18 @@ that claim has to be true. Work whose trigger is not met stays off the board.
 | Work that needs a decision first | a GitHub issue labelled `ready-for-human`, blocking the rest | The decision that repaints the product |
 | Work nobody in this repository can do | a GitHub issue held open with its owner and trigger named in the body | The mobile M0 device walk |
 
+A fourth kind of issue joined on 2026-12-28, and it blocks nothing: work that was seen and is not
+yet specified, labelled `needs-triage`.
+
 **One owner action still blocks shipped code**: the mobile M0 device walk. Three of the original
 four are discharged. `delete-branch-on-merge` read `true` on 2026-09-04. Under #163, on 2026-10-04,
 the hosted project's buckets were created and verified, and the email-template format was recorded
 ([ops/supabase-hosted-project.md](ops/supabase-hosted-project.md)). The buckets did not need the
 dashboard after all: once the owner had logged the CLI in, `supabase seed buckets --linked` created
-them from `supabase/config.toml`.
+them from `supabase/config.toml`. **That was the retired project.** On the current one,
+`xkmutzxdhdigyfisfrwd`, the seed has not been run
+([ops/supabase-hosted-project.md](ops/supabase-hosted-project.md), § 2), and
+[#492](https://github.com/namphuongtran/familyroots/issues/492) holds the reading.
 
 ## Restarting the agent team
 

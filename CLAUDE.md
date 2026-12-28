@@ -11,6 +11,7 @@ Work is tracked as **GitHub issues** on `namphuongtran/familyroots`, through the
 
 - **Picking up work:** take an open issue labelled `ready-for-agent`.
 - **Milestone order and the reason for each boundary:** docs/roadmap.md. It holds no work.
+- **The order of the open issues:** the familyroots project board, https://github.com/users/namphuongtran/projects/4. Decisions still open are the tickets of the open issue labelled `wayfinder:map`.
 - **One pull request per issue.** Do not close two issues in one PR unless they are the same change.
 
 ## Agent skills
