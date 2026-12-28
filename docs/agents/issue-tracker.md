@@ -10,6 +10,9 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 - **Comment on an issue**: `gh issue comment <number> --body "..."`
 - **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
 - **Close**: `gh issue close <number> --comment "..."`
+- **The board**: [the familyroots project](https://github.com/users/namphuongtran/projects/4) holds
+  every issue and orders the open ones top to bottom. Its Status and Area fields are set there and
+  written nowhere else.
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
@@ -56,10 +59,12 @@ in the same file said `done`.
 | Unblocks | the same dependency read from the other end. GitHub renders both directions, so write the edge once |
 | Sources, End state, Verification, Out of scope | the body, per the next section |
 | area, which the seed format had no field for | an `area:*` label, because the label picks the gate set |
-| milestone, which the seed format had no field for | a GitHub milestone, M0 to M4, matching `docs/roadmap.md` |
+| milestone, which the seed format had no field for | a GitHub milestone, M0 to M4 with M2.5 and M3.5 inserted, matching `docs/roadmap.md` |
 
-`docs/roadmap.md:63` says later milestones deliberately carry no open issues. The milestone field is
-what makes that rule checkable.
+Until 2026-12-28 `docs/roadmap.md` said later milestones deliberately carry no open issues. Since
+then they do, and the label carries the claim: only `ready-for-agent` and `ready-for-human` mean
+actionable today, and `needs-triage` means seen and not yet specified ("Where each milestone
+stands"). The milestone field and the label together are what make that checkable.
 
 **Provenance is native too.** GitHub records the author and the creation date, and it links any issue
 whose number you mention. So do not restate who filed the issue or when. Name the issue it came from

@@ -14,7 +14,8 @@ Three rules that are easy to get wrong:
 
 1. Do not write a Status, a Blocked by, or an Unblocks line. GitHub carries all three. Add a blocking
    edge with the issue dependencies UI, or with the gh api call the tracker doc gives.
-2. Set the milestone (M0 to M4) and one area:* label. The area label picks the gate set.
+2. Set the milestone (one of those docs/roadmap.md lists) and one area:* label. The area label
+   picks the gate set.
 3. Apply ready-for-agent yourself, and only after answering this question: can one agent reach the
    end state, run the verification, and commit, without a second decision from the maintainer? If
    the answer is no, this issue holds a decision. File the decision as its own issue and make it
